@@ -122,10 +122,22 @@ class BoOrderLine(Base):
 # 연결
 # ─────────────────────────────────────────────
 def _database_url() -> str:
-    url = get_setting("DATABASE_URL", "")
+    # 방법 1) DB_PASSWORD 만 넣으면 기존 매칭앱과 똑같이 주소를 자동으로 만듭니다.
+    #         (특수문자 * 등은 quote_plus 로 자동 변환 → %2A 로 직접 바꿀 필요 없음)
+    db_password = get_setting("DB_PASSWORD", "")
+    if db_password:
+        from urllib.parse import quote_plus
+        user = get_setting("DB_USER", "postgres")
+        host = get_setting("DB_HOST", "matching-db-2026.cozmuw2eq103.us-east-1.rds.amazonaws.com")
+        port = get_setting("DB_PORT", "5432")
+        name = get_setting("DB_NAME", "matching_db")
+        return f"postgresql+psycopg2://{user}:{quote_plus(db_password.strip())}@{host}:{port}/{name}"
+
+    # 방법 2) DATABASE_URL 전체 주소를 직접 넣은 경우
+    url = get_setting("DATABASE_URL", "").strip().strip('"').strip("'")
     if not url:
         raise RuntimeError(
-            "DATABASE_URL 설정이 없습니다. Render 환경변수 또는 .streamlit/secrets.toml 에 추가해주세요."
+            "DB 설정이 없습니다. Render 환경변수에 DB_PASSWORD (또는 DATABASE_URL)를 추가해주세요."
         )
     # SQLAlchemy 2.x 에서 psycopg2 드라이버를 명시 (기존 매칭앱과 동일한 이유)
     if url.startswith("postgres://"):
