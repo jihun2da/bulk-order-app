@@ -38,12 +38,12 @@ def _startup():
     return True
 
 
-@st.cache_resource(show_spinner="상품 정보를 불러오는 중...")
+@st.cache_resource(show_spinner="상품 정보를 불러오는 중...", max_entries=1)
 def get_catalog(version: str):
     return Catalog()
 
 
-@st.cache_resource(show_spinner="마스터DB를 불러오는 중...", ttl=3600)
+@st.cache_resource(show_spinner="마스터DB를 불러오는 중...")
 def get_master():
     return MasterIndex()
 
@@ -470,14 +470,24 @@ def page_admin_cafe24():
         n_v = db.query(BoC24Variant).count()
     st.write(f"저장된 상품 **{n_p:,}개** / 옵션 **{n_v:,}개** · 마지막 동기화: "
              f"**{get_setting_value('c24_last_sync', '없음')}**")
-    if st.button("🔄 지금 상품 동기화", type="primary", disabled=not cafe24_api.is_configured()):
+    state = cafe24_api.get_sync_state()
+    if state:
+        st.warning(f"⚠️ 이전 동기화가 중간에 멈췄습니다 (상품 {int(state.get('done', 0)):,}개까지 저장됨). "
+                   f"아래 버튼을 누르면 멈춘 곳부터 이어서 진행합니다.")
+    label = "▶️ 이어서 동기화" if state else "🔄 지금 상품 동기화"
+    if st.button(label, type="primary", disabled=not cafe24_api.is_configured()):
         status = st.empty()
+        st.caption("상품이 많으면 수 분 걸립니다. 끝날 때까지 이 화면을 닫지 마세요. 중간에 끊겨도 다시 누르면 이어서 진행합니다.")
         try:
             res = cafe24_api.sync_products(lambda msg: status.write(msg))
             get_catalog.clear()
-            st.success(f"동기화 완료: 상품 {res['products']:,}개 / 옵션 {res['variants']:,}개")
+            st.success(f"동기화 완료: 상품 {res['products']:,}개 / 옵션 {res['variants']:,}개 "
+                      f"(카페24에서 삭제된 상품 {res['removed']:,}개 정리)")
         except Exception as e:
-            st.error(f"동기화 실패: {e}")
+            st.error(f"동기화 실패: {e}  → 다시 누르면 멈춘 곳부터 이어서 진행합니다.")
+    if state and st.button("처음부터 다시 동기화"):
+        set_setting_value(cafe24_api.SYNC_STATE_KEY, "")
+        st.rerun()
 
     st.divider()
     master = get_master()

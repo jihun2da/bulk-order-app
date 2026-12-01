@@ -203,46 +203,13 @@ def _image_url(p: dict) -> str:
     return ""
 
 
-def fetch_all_products(progress_cb=None):
-    """전체 상품 + 품목 조회. (상품, 품목리스트) 목록을 반환
-    카페24는 offset 최대값이 5000이라 상품이 5,000개를 넘으면 offset으로는 다 못 가져옵니다.
-    → 처음부터 since_product_no(이 번호 다음 상품부터) 방식으로 끝까지 가져옵니다."""
-    results = []
-    seen = set()
-    limit = 100
-    since_no = 0
-    while True:
-        params = {"limit": limit, "embed": "variants", "since_product_no": since_no}
-        data = api_get("/admin/products", params)
-        products = data.get("products", [])
-        new_products = [p for p in products if int(p["product_no"]) not in seen]
-        if not new_products:
-            break
-        for p in new_products:
-            variants = p.get("variants")
-            if variants is None:  # embed 미지원 시 개별 조회
-                vdata = api_get(f"/admin/products/{p['product_no']}/variants")
-                variants = vdata.get("variants", [])
-            seen.add(int(p["product_no"]))
-            results.append((p, variants))
-        if progress_cb:
-            progress_cb(f"카페24에서 상품 {len(results):,}개 불러옴...")
-        next_since = max(int(p["product_no"]) for p in products)
-        if len(products) < limit or next_since <= since_no:
-            break
-        since_no = next_since
-    return results
+SYNC_STATE_KEY = "c24_sync_state"  # 진행 중인 동기화 위치 (끊겨도 이어서 하기 위함)
 
 
-def sync_products(progress_cb=None) -> dict:
-    """카페24 상품을 DB로 동기화 (전체 교체 방식, 한 번에 묶어서 저장 → 빠름)"""
-    items = fetch_all_products(progress_cb)
-    if not items:
-        raise Cafe24Error("카페24에서 상품을 하나도 받지 못했습니다. (기존 DB는 그대로 둡니다)")
-    now = datetime.now()
-
-    product_rows, variant_rows, seen_variants = [], [], set()
-    for p, variants in items:
+def _rows_from_page(products, now):
+    """카페24 응답 1페이지(최대 100개) → DB에 넣을 상품/옵션 행"""
+    product_rows, variant_rows, seen_codes = [], [], set()
+    for p in products:
         pno = int(p["product_no"])
         brand, name = split_brand_product(p.get("product_name", ""))
         try:
@@ -263,36 +230,91 @@ def sync_products(progress_cb=None) -> dict:
             "selling": str(p.get("selling", "T")),
             "synced_at": now,
         })
+        variants = p.get("variants")
+        if variants is None:  # embed 미지원 시 개별 조회
+            variants = api_get(f"/admin/products/{pno}/variants").get("variants", [])
         for v in variants or []:
             code = str(v.get("variant_code"))
-            if code in seen_variants:
+            if code in seen_codes:
                 continue
-            seen_variants.add(code)
+            seen_codes.add(code)
             color, size = _variant_color_size(v.get("options"))
             if not color and not size and not v.get("options"):
                 color = "단일옵션"
             variant_rows.append({
-                "variant_code": code,
-                "product_no": pno,
-                "color": color,
-                "size": size,
+                "variant_code": code, "product_no": pno, "color": color, "size": size,
                 "option_text": " / ".join(f"{o.get('name')}:{o.get('value')}" for o in (v.get("options") or [])),
-                "display": str(v.get("display", "T")),
-                "selling": str(v.get("selling", "T")),
+                "display": str(v.get("display", "T")), "selling": str(v.get("selling", "T")),
             })
+    return product_rows, variant_rows
 
-    if progress_cb:
-        progress_cb(f"DB에 저장 중... (상품 {len(product_rows):,}개 / 옵션 {len(variant_rows):,}개)")
-    # 한 번의 작업(트랜잭션)으로 전체 교체: 중간에 실패하면 이전 데이터가 그대로 남음
+
+def _save_page(product_rows, variant_rows):
+    """1페이지 분량을 DB에 바로 저장 (같은 상품은 지우고 새로 넣음)"""
+    pnos = [r["product_no"] for r in product_rows]
+    codes = [r["variant_code"] for r in variant_rows]
     with get_db() as db:
-        db.query(BoC24Variant).delete()
-        db.query(BoC24Product).delete()
-        for i in range(0, len(product_rows), 1000):
-            db.bulk_insert_mappings(BoC24Product, product_rows[i:i + 1000])
-        for i in range(0, len(variant_rows), 2000):
-            db.bulk_insert_mappings(BoC24Variant, variant_rows[i:i + 2000])
-            if progress_cb:
-                progress_cb(f"DB에 저장 중... 옵션 {min(i + 2000, len(variant_rows)):,}/{len(variant_rows):,}")
+        db.query(BoC24Variant).filter(BoC24Variant.product_no.in_(pnos)).delete(synchronize_session=False)
+        if codes:  # 다른 상품으로 옮겨간 옵션코드가 있을 경우 대비
+            db.query(BoC24Variant).filter(BoC24Variant.variant_code.in_(codes)).delete(synchronize_session=False)
+        db.query(BoC24Product).filter(BoC24Product.product_no.in_(pnos)).delete(synchronize_session=False)
+        db.bulk_insert_mappings(BoC24Product, product_rows)
+        if variant_rows:
+            db.bulk_insert_mappings(BoC24Variant, variant_rows)
         db.commit()
-    set_setting_value("c24_last_sync", now.strftime("%Y-%m-%d %H:%M"))
-    return {"products": len(product_rows), "variants": len(variant_rows)}
+
+
+def get_sync_state():
+    raw = get_setting_value(SYNC_STATE_KEY, "")
+    try:
+        return json.loads(raw) if raw else None
+    except Exception:
+        return None
+
+
+def sync_products(progress_cb=None, resume: bool = True) -> dict:
+    """카페24 상품을 DB로 동기화
+    - 100개씩 받자마자 바로 DB에 저장 → 상품이 수만 개여도 메모리를 거의 쓰지 않음
+    - 진행 위치를 저장 → 중간에 끊겨도 다시 누르면 이어서 진행
+    - 끝까지 완료되면, 이번에 받지 못한 상품(카페24에서 삭제된 상품)만 DB에서 정리"""
+    state = get_sync_state() if resume else None
+    if state:
+        started = datetime.fromisoformat(state["started"])
+        since_no = int(state["since"])
+        done = int(state.get("done", 0))
+    else:
+        started = datetime.now().replace(microsecond=0)
+        since_no, done = 0, 0
+    n_variants = 0
+    limit = 100
+    while True:
+        data = api_get("/admin/products", {"limit": limit, "embed": "variants", "since_product_no": since_no})
+        products = [p for p in data.get("products", []) if int(p["product_no"]) > since_no]
+        if not products:
+            break
+        product_rows, variant_rows = _rows_from_page(products, started)
+        _save_page(product_rows, variant_rows)
+        done += len(product_rows)
+        n_variants += len(variant_rows)
+        since_no = max(int(p["product_no"]) for p in products)
+        set_setting_value(SYNC_STATE_KEY, json.dumps({"started": started.isoformat(), "since": since_no, "done": done}))
+        if progress_cb:
+            progress_cb(f"상품 {done:,}개 저장 완료... (계속 진행 중)")
+        if len(data.get("products", [])) < limit:
+            break
+
+    # 완료 → 이번 동기화에서 갱신되지 않은 상품 = 카페24에서 삭제된 상품 → 정리
+    if progress_cb:
+        progress_cb("삭제된 상품 정리 중...")
+    with get_db() as db:
+        old = [r[0] for r in db.query(BoC24Product.product_no).filter(BoC24Product.synced_at < started).all()]
+        for i in range(0, len(old), 1000):
+            chunk = old[i:i + 1000]
+            db.query(BoC24Variant).filter(BoC24Variant.product_no.in_(chunk)).delete(synchronize_session=False)
+            db.query(BoC24Product).filter(BoC24Product.product_no.in_(chunk)).delete(synchronize_session=False)
+        db.commit()
+        total_p = db.query(BoC24Product).count()
+        total_v = db.query(BoC24Variant).count()
+    set_setting_value(SYNC_STATE_KEY, "")
+    set_setting_value("c24_last_sync", datetime.now().strftime("%Y-%m-%d %H:%M"))
+    return {"products": total_p, "variants": total_v, "removed": len(old)}

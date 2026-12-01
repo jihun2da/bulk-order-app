@@ -30,36 +30,44 @@ class Catalog:
         self.load()
 
     def load(self):
+        """상품만 메모리에 올림 (옵션은 필요한 상품만 그때그때 DB에서 불러옴 → 메모리 절약)
+        ORM 객체 대신 필요한 열만 튜플로 읽어서 메모리를 적게 씀"""
+        cols = (BoC24Product.product_no, BoC24Product.product_name, BoC24Product.brand,
+                BoC24Product.name_clean, BoC24Product.norm_key, BoC24Product.model_name,
+                BoC24Product.price, BoC24Product.image_url, BoC24Product.selling, BoC24Product.display)
         with get_db() as db:
-            for p in db.query(BoC24Product).all():
-                self.products[p.product_no] = {
-                    "product_no": p.product_no,
-                    "product_name": p.product_name,
-                    "brand": p.brand,
-                    "name": p.name_clean,
-                    "key": p.norm_key,
-                    "brand_key": make_key(p.brand),
-                    "model_name": p.model_name,
-                    "price": p.price,
-                    "image_url": p.image_url,
-                    "selling": p.selling,
-                    "display": p.display,
+            for (pno, pname, brand, name, key, model, price, img, selling, display) in db.query(*cols).yield_per(5000):
+                self.products[pno] = {
+                    "product_no": pno, "product_name": pname, "brand": brand, "name": name,
+                    "key": key, "brand_key": make_key(brand), "model_name": model, "price": price,
+                    "image_url": img, "selling": selling, "display": display,
                 }
-                self.by_key.setdefault(p.norm_key, []).append(p.product_no)
-            for v in db.query(BoC24Variant).all():
-                self.variants.setdefault(v.product_no, []).append({
-                    "variant_code": v.variant_code,
-                    "color": v.color or "",
-                    "size": v.size or "",
-                    "selling": v.selling,
-                    "display": v.display,
-                })
+                self.by_key.setdefault(key, []).append(pno)
         for pno, p in self.products.items():
             self.keys.append(p["key"])
             self.key_owner.append(pno)
-        # 옵션 정렬(보기 좋게)
-        for pno in self.variants:
-            self.variants[pno].sort(key=lambda v: (v["color"], _size_sort(v["size"])))
+
+    def prefetch_variants(self, product_nos):
+        """여러 상품의 옵션을 한 번에 DB에서 불러와 캐시"""
+        need = [int(p) for p in set(product_nos) if p is not None and p not in self.variants]
+        for i in range(0, len(need), 500):
+            chunk = need[i:i + 500]
+            found = {p: [] for p in chunk}
+            with get_db() as db:
+                rows = db.query(BoC24Variant.product_no, BoC24Variant.variant_code, BoC24Variant.color,
+                                BoC24Variant.size, BoC24Variant.selling, BoC24Variant.display) \
+                    .filter(BoC24Variant.product_no.in_(chunk)).all()
+            for pno, code, color, size, selling, display in rows:
+                found[pno].append({"variant_code": code, "color": color or "", "size": size or "",
+                                   "selling": selling, "display": display})
+            for pno, vs in found.items():
+                vs.sort(key=lambda v: (v["color"], _size_sort(v["size"])))
+                self.variants[pno] = vs
+
+    def _vlist(self, product_no):
+        if product_no not in self.variants:
+            self.prefetch_variants([product_no])
+        return self.variants.get(product_no, [])
 
     @property
     def size(self):
@@ -108,11 +116,11 @@ class Catalog:
     # 옵션 ------------------------------------------------
     def exact_variant(self, product_no: int, color: str, size: str):
         target = option_key(color, size)
-        for v in self.variants.get(product_no, []):
+        for v in self._vlist(product_no):
             if option_key(v["color"], v["size"]) == target:
                 return v["variant_code"]
         # 사이즈 하나뿐인 상품(FREE 등)에서 고객이 사이즈를 안 적은 경우
-        vs = self.variants.get(product_no, [])
+        vs = self._vlist(product_no)
         c_norm = lo.normalize_for_comparison(color)
         same_color = [v for v in vs if lo.normalize_for_comparison(v["color"]) == c_norm]
         if not size and len(same_color) == 1:
@@ -125,7 +133,7 @@ class Catalog:
         s = lo.normalize_for_comparison(size)
         c_canon = _color_canon(c)
         out = []
-        for v in self.variants.get(product_no, []):
+        for v in self._vlist(product_no):
             vc = lo.normalize_for_comparison(v["color"])
             vs = lo.normalize_for_comparison(v["size"])
             if c == vc:
@@ -142,7 +150,7 @@ class Catalog:
         return out
 
     def variant(self, product_no: int, variant_code: str):
-        for v in self.variants.get(product_no, []):
+        for v in self._vlist(product_no):
             if v["variant_code"] == variant_code:
                 return v
         return None

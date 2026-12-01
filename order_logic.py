@@ -106,6 +106,8 @@ def auto_resolve(df: pd.DataFrame, catalog, p_alias: dict, o_alias: dict,
             continue
         unresolved_products[k] = r
 
+    # 이번 주문에 나온 상품들의 옵션만 한 번에 불러오기 (메모리 절약)
+    catalog.prefetch_variants(prod_choice.values())
     unresolved_options = {}
     for _, r in df.iterrows():
         pno = prod_choice.get(r["pkey"])
