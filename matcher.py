@@ -14,7 +14,7 @@ import logic_option as lo
 import logic_text as lt
 from db import (BoC24Product, BoC24Variant, BoOptionAlias, BoProductAlias,
                 get_db, get_engine)
-from name_utils import make_key, option_key, product_key
+from name_utils import make_key, option_key, product_key, strip_kc
 
 
 # ─────────────────────────────────────────────
@@ -37,6 +37,8 @@ class Catalog:
                 BoC24Product.price, BoC24Product.image_url, BoC24Product.selling, BoC24Product.display)
         with get_db() as db:
             for (pno, pname, brand, name, key, model, price, img, selling, display) in db.query(*cols).yield_per(5000):
+                brand = strip_kc(brand)           # 이전에 동기화된 데이터에도 KC 삭제 적용
+                key = product_key(brand, name)
                 self.products[pno] = {
                     "product_no": pno, "product_name": pname, "brand": brand, "name": name,
                     "key": key, "brand_key": make_key(brand), "model_name": model, "price": price,

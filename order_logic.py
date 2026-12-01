@@ -13,7 +13,8 @@ from openpyxl import Workbook
 from db import BoOrderBatch, BoOrderLine, get_db
 from matcher import resolve_price_and_market
 from name_utils import (build_receiver_label, make_key, option_key,
-                        parse_customer_option, split_brand_product)
+                        parse_customer_option, split_brand_product,
+                        split_surcharge, strip_kc)
 
 KST = timezone(timedelta(hours=9))
 
@@ -178,8 +179,12 @@ def build_output_rows(df, catalog, master, prod_choice, opt_choice, eng_code: st
         p = catalog.products[pno]
         v = catalog.variant(pno, opt_choice[(pno, r["okey"])]) or {"color": "", "size": ""}
         color = "" if v["color"] == "단일옵션" else v["color"]
-        size = v["size"]
+        # 옵션값의 추가금 괄호 분리: 'XL(+2000)' → 'XL' + 추가금 2000
+        color, extra_c = split_surcharge(color)
+        size, extra_s = split_surcharge(v["size"])
         market, price, _src = resolve_price_and_market(master, p, color, size)
+        qty = int(r["qty"])
+        supply_total = (price + extra_c + extra_s) * qty   # (1개 공급가 + 추가금) × 수량
         order_name = build_receiver_label(r["customer_name"] or r["recv_name"], r["address"])
         recv_name = build_receiver_label(r["recv_name"] or r["customer_name"], r["address"])
         rows.append([
@@ -190,13 +195,13 @@ def build_output_rows(df, catalog, master, prod_choice, opt_choice, eng_code: st
             "",                           # 고유번호 (나중에 일괄 입력)
             r["seller_name"],             # 판매자명 = 손님 엑셀 '주문자명'
             order_name,                   # 주문자명 = 고객명(주소 3번째 단어)
-            p["brand"],                   # 브랜드
+            strip_kc(p["brand"]),         # 브랜드 (KC 삭제)
             p["name"],                    # 상품명
             color,                        # 색상
             size,                         # 사이즈
-            int(r["qty"]),                # 수량
+            qty,                          # 수량
             market,                       # 상가
-            price,                        # 공급가
+            supply_total,                 # 공급가 = (1개 공급가 + 추가금) × 수량
             "", "",                       # 미송, 비고
             recv_name,                    # 수령자명
             r["phone"],                   # 연락처

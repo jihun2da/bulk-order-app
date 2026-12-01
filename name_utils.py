@@ -18,6 +18,26 @@ def clean_product_text(full_name: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+def strip_kc(brand: str) -> str:
+    """브랜드에서 'KC' 표기 삭제  예) '마이베베KC' → '마이베베'"""
+    return re.sub(r"\s+", " ", str(brand or "").replace("KC", "")).strip()
+
+
+_SURCHARGE_RE = re.compile(r"\(\s*([+-])\s*([\d,]+)\s*원?\s*\)")
+
+
+def split_surcharge(text: str):
+    """옵션값의 추가금 괄호를 분리  예) 'XL(+2,000원)' → ('XL', 2000), '130(-500)' → ('130', -500)
+    추가금 괄호가 없으면 (원래값, 0)"""
+    s = str(text or "")
+    extra = 0
+    for sign, amount in _SURCHARGE_RE.findall(s):
+        value = int(amount.replace(",", "") or 0)
+        extra += value if sign == "+" else -value
+    cleaned = re.sub(r"\s+", " ", _SURCHARGE_RE.sub("", s)).strip()
+    return cleaned, extra
+
+
 def split_brand_product(full_name: str):
     """첫 번째 띄어쓰기 기준으로 브랜드 / 상품명 분리 (기존 매칭앱과 동일한 규칙)
     예) '오조드파파 구비팬츠(S~XL)' → ('오조드파파', '구비팬츠')"""
@@ -29,7 +49,7 @@ def split_brand_product(full_name: str):
     else:
         brand = ""
         name = lt.remove_front_parentheses(lt.remove_size_range_from_product(s))
-    return brand.strip(), name.strip()
+    return strip_kc(brand), name.strip()
 
 
 def make_key(text: str) -> str:
