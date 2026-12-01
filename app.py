@@ -473,7 +473,7 @@ def page_admin_cafe24():
     if st.button("🔄 지금 상품 동기화", type="primary", disabled=not cafe24_api.is_configured()):
         status = st.empty()
         try:
-            res = cafe24_api.sync_products(lambda n: status.write(f"상품 {n:,}개 불러옴..."))
+            res = cafe24_api.sync_products(lambda msg: status.write(msg))
             get_catalog.clear()
             st.success(f"동기화 완료: 상품 {res['products']:,}개 / 옵션 {res['variants']:,}개")
         except Exception as e:

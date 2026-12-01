@@ -204,94 +204,95 @@ def _image_url(p: dict) -> str:
 
 
 def fetch_all_products(progress_cb=None):
-    """전체 상품 + 품목 조회. (상품, 품목리스트) 목록을 반환"""
+    """전체 상품 + 품목 조회. (상품, 품목리스트) 목록을 반환
+    카페24는 offset 최대값이 5000이라 상품이 5,000개를 넘으면 offset으로는 다 못 가져옵니다.
+    → 처음부터 since_product_no(이 번호 다음 상품부터) 방식으로 끝까지 가져옵니다."""
     results = []
-    offset, limit = 0, 100
-    since_no = None
+    seen = set()
+    limit = 100
+    since_no = 0
     while True:
-        params = {"limit": limit, "embed": "variants"}
-        if since_no is None:
-            params["offset"] = offset
-        else:
-            params["since_product_no"] = since_no
-        try:
-            data = api_get("/admin/products", params)
-        except Cafe24Error as e:
-            # offset 최대치를 넘으면 since_product_no 방식으로 전환
-            if since_no is None and offset > 0 and results:
-                since_no = max(p["product_no"] for p, _ in results)
-                continue
-            raise e
+        params = {"limit": limit, "embed": "variants", "since_product_no": since_no}
+        data = api_get("/admin/products", params)
         products = data.get("products", [])
-        if not products:
+        new_products = [p for p in products if int(p["product_no"]) not in seen]
+        if not new_products:
             break
-        for p in products:
+        for p in new_products:
             variants = p.get("variants")
             if variants is None:  # embed 미지원 시 개별 조회
                 vdata = api_get(f"/admin/products/{p['product_no']}/variants")
                 variants = vdata.get("variants", [])
+            seen.add(int(p["product_no"]))
             results.append((p, variants))
         if progress_cb:
-            progress_cb(len(results))
-        if len(products) < limit:
+            progress_cb(f"카페24에서 상품 {len(results):,}개 불러옴...")
+        next_since = max(int(p["product_no"]) for p in products)
+        if len(products) < limit or next_since <= since_no:
             break
-        if since_no is None:
-            offset += limit
-        else:
-            since_no = max(p["product_no"] for p in products)
+        since_no = next_since
     return results
 
 
 def sync_products(progress_cb=None) -> dict:
-    """카페24 상품을 DB로 동기화. 결과 개수를 반환"""
+    """카페24 상품을 DB로 동기화 (전체 교체 방식, 한 번에 묶어서 저장 → 빠름)"""
     items = fetch_all_products(progress_cb)
+    if not items:
+        raise Cafe24Error("카페24에서 상품을 하나도 받지 못했습니다. (기존 DB는 그대로 둡니다)")
     now = datetime.now()
-    seen_products = set()
-    n_variants = 0
-    with get_db() as db:
-        for p, variants in items:
-            pno = int(p["product_no"])
-            seen_products.add(pno)
-            brand, name = split_brand_product(p.get("product_name", ""))
-            try:
-                price = float(p.get("price") or 0)
-            except Exception:
-                price = 0.0
-            row = db.get(BoC24Product, pno) or BoC24Product(product_no=pno)
-            row.product_code = str(p.get("product_code", "") or "")
-            row.product_name = str(p.get("product_name", "") or "")
-            row.brand = brand
-            row.name_clean = name
-            row.norm_key = product_key(brand, name)
-            row.model_name = str(p.get("model_name", "") or "").strip()
-            row.price = price
-            row.image_url = _image_url(p)
-            row.display = str(p.get("display", "T"))
-            row.selling = str(p.get("selling", "T"))
-            row.synced_at = now
-            db.merge(row)
 
-            # 품목은 상품 단위로 지우고 다시 저장 (삭제된 옵션 반영)
-            db.query(BoC24Variant).filter(BoC24Variant.product_no == pno).delete()
-            for v in variants or []:
-                color, size = _variant_color_size(v.get("options"))
-                if not color and not size and not v.get("options"):
-                    color = "단일옵션"
-                db.add(BoC24Variant(
-                    variant_code=str(v.get("variant_code")),
-                    product_no=pno,
-                    color=color, size=size,
-                    option_text=" / ".join(f"{o.get('name')}:{o.get('value')}" for o in (v.get("options") or [])),
-                    display=str(v.get("display", "T")),
-                    selling=str(v.get("selling", "T")),
-                ))
-                n_variants += 1
-        # 카페24에서 삭제된 상품은 DB에서도 제거
-        if seen_products:
-            for old in db.query(BoC24Product).all():
-                if old.product_no not in seen_products:
-                    db.query(BoC24Variant).filter(BoC24Variant.product_no == old.product_no).delete()
-                    db.delete(old)
+    product_rows, variant_rows, seen_variants = [], [], set()
+    for p, variants in items:
+        pno = int(p["product_no"])
+        brand, name = split_brand_product(p.get("product_name", ""))
+        try:
+            price = float(p.get("price") or 0)
+        except Exception:
+            price = 0.0
+        product_rows.append({
+            "product_no": pno,
+            "product_code": str(p.get("product_code", "") or ""),
+            "product_name": str(p.get("product_name", "") or ""),
+            "brand": brand,
+            "name_clean": name,
+            "norm_key": product_key(brand, name),
+            "model_name": str(p.get("model_name", "") or "").strip(),
+            "price": price,
+            "image_url": _image_url(p),
+            "display": str(p.get("display", "T")),
+            "selling": str(p.get("selling", "T")),
+            "synced_at": now,
+        })
+        for v in variants or []:
+            code = str(v.get("variant_code"))
+            if code in seen_variants:
+                continue
+            seen_variants.add(code)
+            color, size = _variant_color_size(v.get("options"))
+            if not color and not size and not v.get("options"):
+                color = "단일옵션"
+            variant_rows.append({
+                "variant_code": code,
+                "product_no": pno,
+                "color": color,
+                "size": size,
+                "option_text": " / ".join(f"{o.get('name')}:{o.get('value')}" for o in (v.get("options") or [])),
+                "display": str(v.get("display", "T")),
+                "selling": str(v.get("selling", "T")),
+            })
+
+    if progress_cb:
+        progress_cb(f"DB에 저장 중... (상품 {len(product_rows):,}개 / 옵션 {len(variant_rows):,}개)")
+    # 한 번의 작업(트랜잭션)으로 전체 교체: 중간에 실패하면 이전 데이터가 그대로 남음
+    with get_db() as db:
+        db.query(BoC24Variant).delete()
+        db.query(BoC24Product).delete()
+        for i in range(0, len(product_rows), 1000):
+            db.bulk_insert_mappings(BoC24Product, product_rows[i:i + 1000])
+        for i in range(0, len(variant_rows), 2000):
+            db.bulk_insert_mappings(BoC24Variant, variant_rows[i:i + 2000])
+            if progress_cb:
+                progress_cb(f"DB에 저장 중... 옵션 {min(i + 2000, len(variant_rows)):,}/{len(variant_rows):,}")
         db.commit()
     set_setting_value("c24_last_sync", now.strftime("%Y-%m-%d %H:%M"))
-    return {"products": len(seen_products), "variants": n_variants}
+    return {"products": len(product_rows), "variants": len(variant_rows)}
