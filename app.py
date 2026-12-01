@@ -487,15 +487,48 @@ def page_admin_users():
             db.commit()
         st.success("저장했습니다.")
 
-    with st.expander("🔑 비밀번호 변경"):
-        target = st.selectbox("계정", table["아이디"].tolist(), index=None)
-        new_pw = st.text_input("새 비밀번호", type="password")
-        if st.button("비밀번호 변경", disabled=not (target and new_pw)):
-            with get_db() as db:
-                u = db.query(BoUser).filter(BoUser.login_id == target).first()
-                u.pw_hash = hash_password(new_pw)
-                db.commit()
-            st.success("변경했습니다.")
+    with st.expander("✏️ 아이디 / 비밀번호 수정", expanded=True):
+        st.caption("수정할 계정을 고른 뒤 새 아이디나 새 비밀번호를 입력하세요. "
+                   "비밀번호 칸을 비워두면 비밀번호는 그대로 유지됩니다. 매칭기록·접수주문은 그대로 이어집니다.")
+        target = st.selectbox("수정할 계정", table["아이디"].tolist(), index=None, key="acc_target")
+        if target:
+            new_id = st.text_input("아이디", value=target, key=f"acc_id_{target}")
+            new_pw = st.text_input("새 비밀번호 (변경하지 않으려면 비워두세요)", type="password", key=f"acc_pw_{target}")
+            new_pw2 = st.text_input("새 비밀번호 확인", type="password", key=f"acc_pw2_{target}")
+            if st.button("수정 내용 저장", type="primary", key="acc_save"):
+                new_id = new_id.strip()
+                id_changed = new_id != target
+                if not new_id:
+                    st.error("아이디를 입력해주세요.")
+                elif not id_changed and not new_pw:
+                    st.info("바뀐 내용이 없습니다.")
+                elif new_pw and new_pw != new_pw2:
+                    st.error("새 비밀번호와 비밀번호 확인이 서로 다릅니다.")
+                else:
+                    with get_db() as db:
+                        if id_changed and db.query(BoUser).filter(BoUser.login_id == new_id).first():
+                            st.error(f"'{new_id}'는 이미 사용 중인 아이디입니다.")
+                        else:
+                            u = db.query(BoUser).filter(BoUser.login_id == target).first()
+                            if id_changed:
+                                u.login_id = new_id
+                                # 접수 주문 목록에 표시되는 아이디도 함께 변경
+                                db.query(BoOrderBatch).filter(BoOrderBatch.user_id == u.id) \
+                                    .update({BoOrderBatch.login_id: new_id}, synchronize_session=False)
+                            if new_pw:
+                                u.pw_hash = hash_password(new_pw)
+                            uid = u.id
+                            db.commit()
+                            # 지금 로그인한 본인 계정의 아이디를 바꾼 경우 화면 정보도 갱신
+                            me = st.session_state.get("user")
+                            if me and me["id"] == uid and id_changed:
+                                me["login_id"] = new_id
+                            done = []
+                            if id_changed:
+                                done.append(f"아이디 '{target}' → '{new_id}'")
+                            if new_pw:
+                                done.append("비밀번호")
+                            st.success(" / ".join(done) + " 수정을 완료했습니다. 고객에게 바뀐 정보를 알려주세요.")
 
 
 # ─────────────────────────────────────────────
