@@ -27,6 +27,7 @@ class Catalog:
         self.by_key = {}     # norm_key -> [product_no]
         self.keys = []       # 유사검색용 키 목록
         self.key_owner = []  # keys 와 같은 순서의 product_no
+        self.by_brand = {}   # brand_key -> [product_no] (같은 브랜드 후보 찾기용)
         self.load()
 
     def load(self):
@@ -48,6 +49,7 @@ class Catalog:
         for pno, p in self.products.items():
             self.keys.append(p["key"])
             self.key_owner.append(pno)
+            self.by_brand.setdefault(p["brand_key"], []).append(pno)
 
     def prefetch_variants(self, product_nos):
         """여러 상품의 옵션을 한 번에 DB에서 불러와 캐시"""
@@ -113,6 +115,45 @@ class Catalog:
                 pno = self.key_owner[idx]
                 if pno not in hits:
                     hits.append(pno)
+        return hits[:limit]
+
+    # 같은 브랜드 전용 후보 / 검색 ----------------------------------
+    SIMILAR_MIN = 50  # 상품명 유사도 기준 (이 점수 미만이면 '비슷한 상품 없음')
+
+    def _brand_pool(self, brand: str):
+        """같은 브랜드 + 판매중(판매중지 제외) 상품 번호 목록. 브랜드를 못 읽으면 전체에서 찾음"""
+        bkey = make_key(strip_kc(brand))
+        if bkey:
+            pool = self.by_brand.get(bkey, [])
+        else:
+            pool = list(self.products.keys())
+        return [p for p in pool if self.products[p].get("selling") != "F"]
+
+    def brand_candidates(self, brand: str, name: str, limit: int = 5):
+        """같은 브랜드에서 상품명이 비슷한 판매중 상품만 [(product_no, 점수)]
+        - 브랜드가 다른 상품, 판매중지 상품은 제외
+        - 같은 브랜드 상품이 1개면 1개만, 비슷한 상품이 없으면 빈 목록"""
+        pool = self._brand_pool(brand)
+        if not pool:
+            return []
+        q = make_key(name)
+        names = [make_key(self.products[p]["name"]) for p in pool]
+        raw = process.extract(q, names, scorer=fuzz.WRatio, limit=limit, score_cutoff=self.SIMILAR_MIN)
+        return [(pool[idx], round(float(score), 1)) for _n, score, idx in raw]
+
+    def brand_search(self, brand: str, keyword: str, limit: int = 10):
+        """고객이 입력한 검색어로 같은 브랜드 + 판매중 상품만 검색"""
+        k = make_key(keyword)
+        if not k:
+            return []
+        pool = self._brand_pool(brand)
+        hits = [p for p in pool if k in self.products[p]["key"] or k in make_key(self.products[p]["product_name"])]
+        if len(hits) < limit and pool:
+            names = [make_key(self.products[p]["name"]) for p in pool]
+            for _n, _s, idx in process.extract(k, names, scorer=fuzz.partial_ratio, limit=limit,
+                                               score_cutoff=self.SIMILAR_MIN):
+                if pool[idx] not in hits:
+                    hits.append(pool[idx])
         return hits[:limit]
 
     # 옵션 ------------------------------------------------

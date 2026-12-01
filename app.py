@@ -22,7 +22,7 @@ from matcher import (Catalog, MasterIndex, delete_option_alias,
                      save_option_aliases, save_product_alias,
                      save_product_aliases)
 from name_utils import display_name, md_safe
-from order_logic import (INPUT_HEADERS, InputFormatError, auto_resolve,
+from order_logic import (INPUT_HEADERS, UNREG, InputFormatError, auto_resolve,
                          build_output_rows, load_batch_rows, next_order_date,
                          read_customer_excel, recipient_count,
                          rows_to_excel_bytes, save_batch, validate_rows)
@@ -215,6 +215,11 @@ def page_upload(user, acting):
     preview = []
     for _, r in df.iterrows():
         pno = up["prod_choice"][r["pkey"]]
+        if pno == UNREG:
+            preview.append({"행": r["excel_row"], "수령인": r["recv_name"], "주문 상품명": r["raw_product"],
+                            "주문 옵션": r["raw_option"], "→ 쇼핑몰 상품": "🆕 미등록 상품 (주문 내용 그대로)",
+                            "→ 색상": r["in_color"], "→ 사이즈": r["in_size"], "수량": r["qty"]})
+            continue
         p = catalog.products[pno]
         v = catalog.variant(pno, up["opt_choice"][(pno, r["okey"])]) or {}
         preview.append({"행": r["excel_row"], "수령인": r["recv_name"], "주문 상품명": r["raw_product"],
@@ -225,7 +230,8 @@ def page_upload(user, acting):
     with st.expander("✏️ 잘못 변환된 상품이 있으면 여기서 다시 선택"):
         options = sorted(df["pkey"].unique(), key=lambda k: df.loc[df["pkey"] == k, "raw_product"].iloc[0])
         label = {k: f"{df.loc[df['pkey'] == k, 'raw_product'].iloc[0]} → "
-                    f"{display_name(catalog.products[up['prod_choice'][k]]['product_name'])}" for k in options}
+                    + ("🆕 미등록 상품" if up['prod_choice'][k] == UNREG
+                       else display_name(catalog.products[up['prod_choice'][k]]['product_name'])) for k in options}
         fix = st.selectbox("다시 선택할 상품", options, index=None, format_func=lambda k: label[k], key="fix_sel")
         if fix:
             st.button("이 상품 다시 선택하기", key="fix_btn", on_click=_undo_product,
@@ -271,15 +277,22 @@ def _confirm_option(up, user_id, ok, raw_text, widget_key):
 
 def _confirm_products_all(up, user_id, items):
     """폼에서 고른 상품 번호를 한 번에 확정 + 매칭기록 저장 (고르지 않은 항목은 그대로 남음)"""
-    chosen = []
+    chosen, unreg = [], 0
     for pkey, raw_text in items:
+        if st.session_state.get(f"ur_{pkey}"):
+            # 미등록 상품 주문: 이번 주문에만 적용, 매칭기록(DB)에는 저장하지 않음 → 다음 주문에 다시 선택
+            up["prod_choice"][pkey] = UNREG
+            unreg += 1
+            continue
         choice = st.session_state.get(f"pr_{pkey}")
         if choice is not None:
             up["prod_choice"][pkey] = choice
             chosen.append((pkey, raw_text, choice))
     save_product_aliases(user_id, chosen)
-    left = len(items) - len(chosen)
-    up["flash"] = f"상품 {len(chosen)}개를 확정했습니다." + (f" (아직 고르지 않은 상품 {left}개)" if left else "")
+    left = len(items) - len(chosen) - unreg
+    up["flash"] = (f"상품 {len(chosen)}개를 확정했습니다."
+                   + (f" 미등록 상품 주문 {unreg}개." if unreg else "")
+                   + (f" (아직 고르지 않은 상품 {left}개)" if left else ""))
 
 
 def _confirm_options_all(up, user_id, items):
@@ -335,22 +348,25 @@ def product_picker(k, r, df, catalog, up):
                                 placeholder="예) 구비팬츠")
         ck = (k, keyword or "")
         if ck not in cache:  # 같은 항목은 다시 계산하지 않음 (화면이 빨라짐)
-            cands = [pno for pno, _ in catalog.candidates(r["in_brand"], r["in_name"], limit=5)]
+            # 같은 브랜드 + 판매중 상품만 (브랜드가 다르거나 판매중지인 상품은 제외)
+            cands = [pno for pno, _ in catalog.brand_candidates(r["in_brand"], r["in_name"], limit=5)]
             if keyword:
-                found = catalog.search(keyword, limit=10)
+                found = catalog.brand_search(r["in_brand"], keyword, limit=10)
                 cands = found + [c for c in cands if c not in found]
             cache[ck] = cands[:10]
         cands = cache[ck]
         if not cands:
-            st.warning("비슷한 상품을 찾지 못했습니다. 검색어를 바꿔보세요.")
-            return
-        for start in range(0, len(cands), 5):
-            cols = st.columns(5)
-            for i, pno in enumerate(cands[start:start + 5]):
-                _product_card(cols[i], catalog, pno, start + i + 1)
-        number = {pno: i + 1 for i, pno in enumerate(cands)}
-        st.radio("맞는 상품 번호를 고르세요", cands, index=None, horizontal=True, key=f"pr_{k}",
-                 format_func=lambda pno: f"{number[pno]}번")
+            st.warning(f"상품이 없습니다. ('{r['in_brand'] or '브랜드 없음'}' 브랜드에 비슷한 판매중 상품이 없습니다) "
+                       "→ 검색어를 바꿔보거나, 아래 '미등록 상품으로 주문'을 체크해주세요.")
+        else:
+            for start in range(0, len(cands), 5):
+                cols = st.columns(5)
+                for i, pno in enumerate(cands[start:start + 5]):
+                    _product_card(cols[i], catalog, pno, start + i + 1)
+            number = {pno: i + 1 for i, pno in enumerate(cands)}
+            st.radio("맞는 상품 번호를 고르세요", cands, index=None, horizontal=True, key=f"pr_{k}",
+                     format_func=lambda pno: f"{number[pno]}번")
+        st.checkbox("🆕 미등록 상품으로 주문 (쇼핑몰에 없는 상품 · 이번 주문에만 적용, 저장 안 함)", key=f"ur_{k}")
 
 
 def option_picker(ok, r, df, catalog, up):

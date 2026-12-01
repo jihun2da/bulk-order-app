@@ -18,6 +18,9 @@ from name_utils import (build_receiver_label, make_key, option_key,
 
 KST = timezone(timedelta(hours=9))
 
+# 미등록 상품 표시값 (상품번호 0은 카페24에 없음). 매칭기록(DB)에는 저장하지 않음
+UNREG = 0
+
 # 고객 업로드 양식 (푸른달키즈 양식, 13개 열) - 열 '위치'로 읽습니다 (고객명 열이 2개라서)
 INPUT_HEADERS = ["주문일", "주문자ID(주문번호)", "주문자명", "고객명", "브랜드/상품명", "옵션",
                  "수량", "옵션가", "고객명", "전화번호", "주소", "배송메세지", "판매자상품코드"]
@@ -108,11 +111,11 @@ def auto_resolve(df: pd.DataFrame, catalog, p_alias: dict, o_alias: dict,
         unresolved_products[k] = r
 
     # 이번 주문에 나온 상품들의 옵션만 한 번에 불러오기 (메모리 절약)
-    catalog.prefetch_variants(prod_choice.values())
+    catalog.prefetch_variants([p for p in prod_choice.values() if p != UNREG])
     unresolved_options = {}
     for _, r in df.iterrows():
         pno = prod_choice.get(r["pkey"])
-        if pno is None:
+        if pno is None or pno == UNREG:  # 미등록 상품은 옵션 선택 없음
             continue
         ok = (pno, r["okey"])
         if ok in opt_choice or ok in unresolved_options:
@@ -143,6 +146,8 @@ def validate_rows(df: pd.DataFrame, catalog, prod_choice, opt_choice):
         pno = prod_choice.get(r["pkey"])
         if pno is None:
             errors.append((row_no, f"상품 미선택: {r['raw_product']}"))
+        elif pno == UNREG:
+            warnings.append((row_no, f"미등록 상품 주문: {r['raw_product']} / {r['raw_option']}"))
         elif (pno, r["okey"]) not in opt_choice:
             errors.append((row_no, f"옵션 미선택: {r['raw_product']} / {r['raw_option']}"))
         else:
@@ -176,8 +181,15 @@ def build_output_rows(df, catalog, master, prod_choice, opt_choice, eng_code: st
     rows = []
     for _, r in df.iterrows():
         pno = prod_choice[r["pkey"]]
-        p = catalog.products[pno]
-        v = catalog.variant(pno, opt_choice[(pno, r["okey"])]) or {"color": "", "size": ""}
+        memo = ""
+        if pno == UNREG:
+            # 미등록 상품: 고객이 적은 브랜드/상품명/옵션 그대로, 상가·공급가는 마스터DB에 있으면 사용
+            p = {"brand": strip_kc(r["in_brand"]), "name": r["in_name"], "model_name": "", "price": 0}
+            v = {"color": r["in_color"], "size": r["in_size"]}
+            memo = "미등록상품"
+        else:
+            p = catalog.products[pno]
+            v = catalog.variant(pno, opt_choice[(pno, r["okey"])]) or {"color": "", "size": ""}
         color = "" if v["color"] == "단일옵션" else v["color"]
         # 옵션값의 추가금 괄호 분리: 'XL(+2000)' → 'XL' + 추가금 2000
         color, extra_c = split_surcharge(color)
@@ -202,7 +214,7 @@ def build_output_rows(df, catalog, master, prod_choice, opt_choice, eng_code: st
             qty,                          # 수량
             market,                       # 상가
             supply_total,                 # 공급가 = (1개 공급가 + 추가금) × 수량
-            "", "",                       # 미송, 비고
+            "", memo,                     # 미송, 비고 (미등록 상품이면 '미등록상품')
             recv_name,                    # 수령자명
             r["phone"],                   # 연락처
             r["address"],                 # 주소
