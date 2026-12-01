@@ -19,7 +19,9 @@ from db import (BoC24Product, BoC24Variant, BoOptionAlias, BoOrderBatch,
                 hash_password, init_db, set_setting_value)
 from matcher import (Catalog, MasterIndex, delete_option_alias,
                      delete_product_alias, load_aliases, save_option_alias,
-                     save_product_alias)
+                     save_option_aliases, save_product_alias,
+                     save_product_aliases)
+from name_utils import display_name, md_safe
 from order_logic import (INPUT_HEADERS, InputFormatError, auto_resolve,
                          build_output_rows, load_batch_rows, next_order_date,
                          read_customer_excel, recipient_count,
@@ -171,19 +173,37 @@ def page_upload(user, acting):
     m3.metric("자동 변환 완료", f"{n_lines - n_need:,}")
     m4.metric("선택 필요", f"{n_need:,}")
 
-    # ① 상품 선택
+    # ① 상품 선택 - 번호를 모두 고른 뒤 한 번에 확정 (폼 안에서는 번호를 눌러도 화면이 다시 그려지지 않음)
     if unresolved_p:
         st.subheader(f"① 상품 선택 ({len(unresolved_p)}개)")
-        st.caption("쇼핑몰 상품명과 다른 상품입니다. 맞는 상품을 골라주세요. 한번 고르면 다음 주문부터는 자동으로 변환됩니다.")
-        for k, r in list(unresolved_p.items()):
-            product_picker(k, r, df, catalog, acting, up)
+        st.caption("쇼핑몰 상품명과 다른 상품입니다. 맞는 상품 번호를 **모두 고른 다음**, 맨 아래 "
+                   "**[✅ 고른 상품 한 번에 확정]**을 한 번만 눌러주세요. 한번 고르면 다음 주문부터는 자동으로 변환됩니다.")
+        items_p = list(unresolved_p.items())
+        with st.form("form_products", border=False):
+            for k, r in items_p:
+                product_picker(k, r, df, catalog, up)
+            f1, f2 = st.columns([1, 2])
+            f1.form_submit_button("🔍 검색어 적용", width="stretch")
+            f2.form_submit_button("✅ 고른 상품 한 번에 확정", type="primary", width="stretch",
+                                  on_click=_confirm_products_all,
+                                  args=(up, acting["id"], [(k, r["raw_product"]) for k, r in items_p]))
 
-    # ② 옵션 선택
+    # ② 옵션 선택 - 마찬가지로 모두 고른 뒤 한 번에 확정
     if unresolved_o:
         st.subheader(f"② 옵션 선택 ({len(unresolved_o)}개)")
-        st.caption("쇼핑몰 옵션명과 다른 옵션입니다. 맞는 옵션을 골라주세요.")
-        for ok, r in list(unresolved_o.items()):
-            option_picker(ok, r, df, catalog, acting, up)
+        st.caption("쇼핑몰 옵션명과 다른 옵션입니다. 맞는 옵션을 **모두 고른 다음**, 맨 아래 "
+                   "**[✅ 고른 옵션 한 번에 확정]**을 눌러주세요.")
+        items_o = list(unresolved_o.items())
+        with st.form("form_options", border=False):
+            for ok, r in items_o:
+                option_picker(ok, r, df, catalog, up)
+            st.form_submit_button("✅ 고른 옵션 한 번에 확정", type="primary", width="stretch",
+                                  on_click=_confirm_options_all,
+                                  args=(up, acting["id"], [(ok, r["raw_option"], r["pkey"]) for ok, r in items_o]))
+
+    msg = up.pop("flash", None)
+    if msg:
+        st.success(msg)
 
     if unresolved_p or unresolved_o:
         st.warning("위 항목을 모두 선택하면 주문 미리보기와 접수 버튼이 나타납니다.")
@@ -198,14 +218,14 @@ def page_upload(user, acting):
         p = catalog.products[pno]
         v = catalog.variant(pno, up["opt_choice"][(pno, r["okey"])]) or {}
         preview.append({"행": r["excel_row"], "수령인": r["recv_name"], "주문 상품명": r["raw_product"],
-                        "주문 옵션": r["raw_option"], "→ 쇼핑몰 상품": p["product_name"],
+                        "주문 옵션": r["raw_option"], "→ 쇼핑몰 상품": display_name(p["product_name"]),
                         "→ 색상": v.get("color", ""), "→ 사이즈": v.get("size", ""), "수량": r["qty"]})
     st.dataframe(pd.DataFrame(preview), width="stretch", hide_index=True, height=400)
 
     with st.expander("✏️ 잘못 변환된 상품이 있으면 여기서 다시 선택"):
         options = sorted(df["pkey"].unique(), key=lambda k: df.loc[df["pkey"] == k, "raw_product"].iloc[0])
         label = {k: f"{df.loc[df['pkey'] == k, 'raw_product'].iloc[0]} → "
-                    f"{catalog.products[up['prod_choice'][k]]['product_name']}" for k in options}
+                    f"{display_name(catalog.products[up['prod_choice'][k]]['product_name'])}" for k in options}
         fix = st.selectbox("다시 선택할 상품", options, index=None, format_func=lambda k: label[k], key="fix_sel")
         if fix:
             st.button("이 상품 다시 선택하기", key="fix_btn", on_click=_undo_product,
@@ -249,6 +269,40 @@ def _confirm_option(up, user_id, ok, raw_text, widget_key):
     save_option_alias(user_id, ok[0], ok[1], raw_text, choice)
 
 
+def _confirm_products_all(up, user_id, items):
+    """폼에서 고른 상품 번호를 한 번에 확정 + 매칭기록 저장 (고르지 않은 항목은 그대로 남음)"""
+    chosen = []
+    for pkey, raw_text in items:
+        choice = st.session_state.get(f"pr_{pkey}")
+        if choice is not None:
+            up["prod_choice"][pkey] = choice
+            chosen.append((pkey, raw_text, choice))
+    save_product_aliases(user_id, chosen)
+    left = len(items) - len(chosen)
+    up["flash"] = f"상품 {len(chosen)}개를 확정했습니다." + (f" (아직 고르지 않은 상품 {left}개)" if left else "")
+
+
+def _confirm_options_all(up, user_id, items):
+    """폼에서 고른 옵션을 한 번에 확정. '상품을 잘못 골랐어요' 체크한 항목은 상품 선택으로 되돌림"""
+    chosen, undone = [], set()
+    for ok, raw_text, pkey in items:
+        pno, okey = ok
+        if st.session_state.get(f"orb_{pno}_{okey}"):
+            if pkey not in undone:
+                _undo_product(up, user_id, pkey)
+                undone.add(pkey)
+            continue
+        choice = st.session_state.get(f"op_{pno}_{okey}")
+        if choice is not None:
+            up["opt_choice"][ok] = choice
+            chosen.append((pno, okey, raw_text, choice))
+    save_option_aliases(user_id, chosen)
+    msg = f"옵션 {len(chosen)}개를 확정했습니다."
+    if undone:
+        msg += f" 상품 {len(undone)}개는 다시 선택하도록 되돌렸습니다."
+    up["flash"] = msg
+
+
 def _undo_product(up, user_id, pkey, also_options=False):
     """상품 선택 취소 (저장된 매칭기록도 삭제). also_options=True 면 그 상품의 옵션 선택도 취소"""
     pno = up["prod_choice"].pop(pkey, None)
@@ -267,20 +321,26 @@ def _product_card(col, catalog, pno, number):
         if p.get("image_url"):
             st.image(p["image_url"], width="stretch")
         sold = " (판매중지)" if p.get("selling") == "F" else ""
-        st.markdown(f"**{number}.** {p['product_name']}{sold}")
+        st.markdown(f"**{number}.** {md_safe(display_name(p['product_name']))}{sold}")
         st.caption(f"{int(p['price'] or 0):,}원")
 
 
-def product_picker(k, r, df, catalog, acting, up):
+def product_picker(k, r, df, catalog, up):
+    """폼 안에서 그리는 상품 후보 1개 묶음 (확정 버튼은 폼 맨 아래 하나만)"""
     cnt = int((df["pkey"] == k).sum())
+    cache = up.setdefault("cand_cache", {})
     with st.container(border=True):
         st.markdown(f"**주문 상품명:** `{r['raw_product']}`  ·  옵션 예: `{r['raw_option']}`  ·  **{cnt}줄**")
-        keyword = st.text_input("찾는 상품이 없으면 검색해보세요", key=f"ps_{k}", placeholder="예) 구비팬츠")
-        cands = [pno for pno, _ in catalog.candidates(r["in_brand"], r["in_name"], limit=5)]
-        if keyword:
-            found = catalog.search(keyword, limit=10)
-            cands = found + [c for c in cands if c not in found]
-        cands = cands[:10]
+        keyword = st.text_input("찾는 상품이 없으면 검색어 입력 후 아래 [🔍 검색어 적용]", key=f"ps_{k}",
+                                placeholder="예) 구비팬츠")
+        ck = (k, keyword or "")
+        if ck not in cache:  # 같은 항목은 다시 계산하지 않음 (화면이 빨라짐)
+            cands = [pno for pno, _ in catalog.candidates(r["in_brand"], r["in_name"], limit=5)]
+            if keyword:
+                found = catalog.search(keyword, limit=10)
+                cands = found + [c for c in cands if c not in found]
+            cache[ck] = cands[:10]
+        cands = cache[ck]
         if not cands:
             st.warning("비슷한 상품을 찾지 못했습니다. 검색어를 바꿔보세요.")
             return
@@ -289,13 +349,12 @@ def product_picker(k, r, df, catalog, acting, up):
             for i, pno in enumerate(cands[start:start + 5]):
                 _product_card(cols[i], catalog, pno, start + i + 1)
         number = {pno: i + 1 for i, pno in enumerate(cands)}
-        choice = st.radio("맞는 상품 번호를 고르세요", cands, index=None, horizontal=True, key=f"pr_{k}",
-                          format_func=lambda pno: f"{number[pno]}번")
-        st.button("선택 확정", key=f"pb_{k}", disabled=choice is None,
-                  on_click=_confirm_product, args=(up, acting["id"], k, r["raw_product"], f"pr_{k}"))
+        st.radio("맞는 상품 번호를 고르세요", cands, index=None, horizontal=True, key=f"pr_{k}",
+                 format_func=lambda pno: f"{number[pno]}번")
 
 
-def option_picker(ok, r, df, catalog, acting, up):
+def option_picker(ok, r, df, catalog, up):
+    """폼 안에서 그리는 옵션 선택 1개 (확정 버튼은 폼 맨 아래 하나만)"""
     pno, okey = ok
     p = catalog.products[pno]
     cnt = int(((df["okey"] == okey) & (df["pkey"].map(up["prod_choice"]) == pno)).sum())
@@ -306,29 +365,25 @@ def option_picker(ok, r, df, catalog, acting, up):
             if p.get("image_url"):
                 st.image(p["image_url"], width="stretch")
         with c2:
-            st.markdown(f"**{p['product_name']}**  ·  주문 옵션: `{r['raw_option']}`  ·  **{cnt}줄**")
+            st.markdown(f"**{md_safe(display_name(p['product_name']))}**  ·  주문 옵션: `{r['raw_option']}`  ·  **{cnt}줄**")
             if not ranked:
-                st.error("이 상품은 쇼핑몰에 옵션 정보가 없습니다. 관리자에게 문의해주세요.")
-                return
-            codes = [v["variant_code"] for v, _ in ranked]
-            info = {v["variant_code"]: (v, s) for v, s in ranked}
+                st.error("이 상품은 쇼핑몰에 옵션 정보가 없습니다. 아래 '상품을 잘못 골랐어요'를 체크하거나 관리자에게 문의해주세요.")
+            else:
+                codes = [v["variant_code"] for v, _ in ranked]
+                info = {v["variant_code"]: (v, s) for v, s in ranked}
 
-            def label(code):
-                v, s = info[code]
-                txt = " / ".join(x for x in (v["color"], v["size"]) if x)
-                if v.get("selling") == "F":
-                    txt += " (품절)"
-                if code == codes[0] and s >= 60:
-                    txt += "  ⭐추천"
-                return txt
+                def label(code):
+                    v, s = info[code]
+                    txt = " / ".join(x for x in (v["color"], v["size"]) if x)
+                    if v.get("selling") == "F":
+                        txt += " (품절)"
+                    if code == codes[0] and s >= 60:
+                        txt += "  ⭐추천"
+                    return txt
 
-            choice = st.selectbox("맞는 옵션을 고르세요", codes, index=None, format_func=label,
-                                  key=f"op_{pno}_{okey}", placeholder="옵션 선택")
-            b1, b2 = st.columns([1, 1])
-            b1.button("선택 확정", key=f"ob_{pno}_{okey}", disabled=choice is None,
-                      on_click=_confirm_option, args=(up, acting["id"], ok, r["raw_option"], f"op_{pno}_{okey}"))
-            b2.button("상품을 잘못 골랐어요", key=f"orb_{pno}_{okey}",
-                      on_click=_undo_product, args=(up, acting["id"], r["pkey"]))
+                st.selectbox("맞는 옵션을 고르세요", codes, index=None, format_func=label,
+                             key=f"op_{pno}_{okey}", placeholder="옵션 선택")
+            st.checkbox("상품을 잘못 골랐어요 (확정 시 상품 선택으로 되돌림)", key=f"orb_{pno}_{okey}")
 
 
 # ─────────────────────────────────────────────

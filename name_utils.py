@@ -74,3 +74,15 @@ def build_receiver_label(receiver: str, address: str) -> str:
     if receiver.endswith(suffix):
         return receiver
     return f"{receiver}{suffix}"
+
+
+def display_name(name: str) -> str:
+    """화면 표시용: 카페24 상품명의 <br> 줄바꿈 태그를 띄어쓰기로 바꿈
+    예) '마이베베KC 입체하트핀<br><2개한세트><br>*FREE*' → '마이베베KC 입체하트핀 <2개한세트> *FREE*'"""
+    s = re.sub(r"<br\s*/?>", " ", str(name or ""), flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def md_safe(text: str) -> str:
+    """마크다운에서 *, _ 가 기울임/굵게로 바뀌지 않도록 처리"""
+    return str(text).replace("\\", "\\\\").replace("*", "\\*").replace("_", "\\_").replace("~", "\\~")

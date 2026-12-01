@@ -219,6 +219,41 @@ def save_product_alias(user_id: int, raw_key: str, raw_text: str, product_no: in
         db.commit()
 
 
+def save_product_aliases(user_id: int, items):
+    """items = [(raw_key, raw_text, product_no), ...] 를 한 번에 저장"""
+    if not items:
+        return
+    with get_db() as db:
+        keys = [k for k, _, _ in items]
+        existing = {a.raw_key: a for a in db.query(BoProductAlias)
+                    .filter(BoProductAlias.user_id == user_id, BoProductAlias.raw_key.in_(keys))}
+        for raw_key, raw_text, pno in items:
+            row = existing.get(raw_key)
+            if row:
+                row.product_no, row.raw_text = pno, raw_text
+            else:
+                db.add(BoProductAlias(user_id=user_id, raw_key=raw_key, raw_text=raw_text, product_no=pno))
+        db.commit()
+
+
+def save_option_aliases(user_id: int, items):
+    """items = [(product_no, raw_key, raw_text, variant_code), ...] 를 한 번에 저장"""
+    if not items:
+        return
+    with get_db() as db:
+        pnos = list({p for p, _, _, _ in items})
+        existing = {(a.product_no, a.raw_key): a for a in db.query(BoOptionAlias)
+                    .filter(BoOptionAlias.user_id == user_id, BoOptionAlias.product_no.in_(pnos))}
+        for pno, raw_key, raw_text, code in items:
+            row = existing.get((pno, raw_key))
+            if row:
+                row.variant_code, row.raw_text = code, raw_text
+            else:
+                db.add(BoOptionAlias(user_id=user_id, product_no=pno, raw_key=raw_key,
+                                     raw_text=raw_text, variant_code=code))
+        db.commit()
+
+
 def delete_product_alias(user_id: int, raw_key: str):
     """고객이 '상품 다시 선택'을 누르면 저장된 매칭기록 삭제"""
     with get_db() as db:
